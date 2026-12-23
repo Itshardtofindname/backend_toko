@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -80,80 +79,138 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now().UTC()
 		writeJSON(w, http.StatusOK, response{Status: "ok", Service: "backend_toko", Version: "v1", Timestamp: &now})
-	case "/api/v1/products", "/api/index/v1/products":
-		if !authorized(r) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	case "/api/v1/me":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, "GET, OPTIONS")
 			return
 		}
+		user, ok := requireRole(w, r, "cashier", "packer", "manager")
+		if ok {
+			writeJSON(w, http.StatusOK, user)
+		}
+	case "/api/v1/products", "/api/index/v1/products":
 		switch r.Method {
 		case http.MethodGet:
+			if _, ok := requireRole(w, r, "cashier", "packer", "manager"); !ok {
+				return
+			}
 			listProducts(w, r)
 		case http.MethodPost:
+			if _, ok := requireRole(w, r, "cashier", "packer"); !ok {
+				return
+			}
 			saveProduct(w, r)
 		case http.MethodDelete:
+			if _, ok := requireRole(w, r, "cashier", "packer"); !ok {
+				return
+			}
 			deleteProduct(w, r)
 		default:
 			methodNotAllowed(w, "GET, POST, DELETE, OPTIONS")
 		}
 	case "/api/v1/receipts", "/api/index/v1/receipts":
-		if !authorized(r) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-			return
-		}
 		switch r.Method {
 		case http.MethodGet:
+			if _, ok := requireRole(w, r, "packer", "manager"); !ok {
+				return
+			}
 			listReceipts(w, r)
 		case http.MethodPost:
-			createReceipt(w, r)
+			user, ok := requireRole(w, r, "packer")
+			if !ok {
+				return
+			}
+			createReceipt(w, r, user)
 		default:
 			methodNotAllowed(w, "GET, POST, OPTIONS")
 		}
 	case "/api/v1/sales", "/api/index/v1/sales":
-		if !authorized(r) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-			return
-		}
 		switch r.Method {
 		case http.MethodGet:
+			if _, ok := requireRole(w, r, "cashier", "manager"); !ok {
+				return
+			}
 			listSales(w, r)
 		case http.MethodPost:
-			createSale(w, r)
+			user, ok := requireRole(w, r, "cashier")
+			if !ok {
+				return
+			}
+			createSale(w, r, user)
+		default:
+			methodNotAllowed(w, "GET, POST, OPTIONS")
+		}
+	case "/api/v1/stock-requests":
+		switch r.Method {
+		case http.MethodGet:
+			user, ok := requireRole(w, r, "cashier", "packer", "manager")
+			if !ok {
+				return
+			}
+			listStockRequests(w, r, user)
+		case http.MethodPost:
+			user, ok := requireRole(w, r, "cashier")
+			if !ok {
+				return
+			}
+			createStockRequest(w, r, user)
 		default:
 			methodNotAllowed(w, "GET, POST, OPTIONS")
 		}
 	default:
 		if strings.HasPrefix(path, "/api/v1/receipts/") {
-			if !authorized(r) {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			user, ok := requireRole(w, r, "packer")
+			if !ok {
 				return
 			}
 			if r.Method != http.MethodDelete {
 				methodNotAllowed(w, "DELETE, OPTIONS")
 				return
 			}
-			cancelReceipt(w, r, strings.TrimPrefix(path, "/api/v1/receipts/"))
+			cancelReceipt(w, r, strings.TrimPrefix(path, "/api/v1/receipts/"), user)
 			return
 		}
 		if strings.HasPrefix(path, "/api/v1/sales/") {
-			if !authorized(r) {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			user, ok := requireRole(w, r, "cashier")
+			if !ok {
 				return
 			}
 			if r.Method != http.MethodDelete {
 				methodNotAllowed(w, "DELETE, OPTIONS")
 				return
 			}
-			cancelSale(w, r, strings.TrimPrefix(path, "/api/v1/sales/"))
+			cancelSale(w, r, strings.TrimPrefix(path, "/api/v1/sales/"), user)
+			return
+		}
+		if strings.HasPrefix(path, "/api/v1/stock-requests/") {
+			parts := strings.Split(strings.TrimPrefix(path, "/api/v1/stock-requests/"), "/")
+			if len(parts) != 2 || !validUUID(parts[0]) || r.Method != http.MethodPost {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "route not found"})
+				return
+			}
+			switch parts[1] {
+			case "submit":
+				user, ok := requireRole(w, r, "packer")
+				if ok {
+					submitStockRequest(w, r, parts[0], user)
+				}
+			case "decision":
+				user, ok := requireRole(w, r, "manager")
+				if ok {
+					decideStockRequest(w, r, parts[0], user)
+				}
+			case "receive":
+				user, ok := requireRole(w, r, "packer")
+				if ok {
+					createReceiptForRequest(w, r, parts[0], user)
+				}
+			default:
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "route not found"})
+			}
 			return
 		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "route not found"})
 	}
-}
-
-func authorized(r *http.Request) bool {
-	expected := strings.TrimSpace(os.Getenv("APP_API_TOKEN"))
-	provided := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-	return expected != "" && len(expected) == len(provided) && subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
 }
 
 func methodNotAllowed(w http.ResponseWriter, allow string) {

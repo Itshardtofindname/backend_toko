@@ -15,9 +15,10 @@ import (
 )
 
 type receiptRequest struct {
-	RequestID    string `json:"request_id"`
-	SupplierName string `json:"supplier_name"`
-	Items        []struct {
+	RequestID      string `json:"request_id"`
+	StockRequestID string `json:"stock_request_id"`
+	SupplierName   string `json:"supplier_name"`
+	Items          []struct {
 		SKU      string  `json:"sku"`
 		Quantity int64   `json:"quantity"`
 		UnitCost float64 `json:"unit_cost"`
@@ -43,6 +44,9 @@ type receiptItem struct {
 type receiptRecord struct {
 	ReceiptID    string        `json:"receipt_id"`
 	ReceiptNo    string        `json:"receipt_no"`
+	RequestID    *string       `json:"request_id"`
+	BatchNo      *string       `json:"batch_no"`
+	CreatedBy    *string       `json:"created_by"`
 	SupplierName string        `json:"supplier_name"`
 	ReceivedAt   string        `json:"received_at"`
 	TotalAmount  float64       `json:"total_amount"`
@@ -122,8 +126,8 @@ func fetchSupabaseJSON(r *http.Request, path string, target any) error {
 	return nil
 }
 
-func callSupabaseRPC(r *http.Request, name string, payload any) error {
-	body, err := json.Marshal(map[string]any{"payload": payload})
+func callSupabaseRPCArgs(r *http.Request, name string, args map[string]any) error {
+	body, err := json.Marshal(args)
 	if err != nil {
 		return err
 	}
@@ -149,7 +153,7 @@ func getProducts(r *http.Request) ([]product, error) {
 func listReceipts(w http.ResponseWriter, r *http.Request) {
 	var rows []receiptRecord
 	err := fetchSupabaseJSON(r,
-		"stock_receipts?select=receipt_id,receipt_no,supplier_name,received_at,total_amount,status,cancelled_at,items:stock_receipt_items(*)&order=received_at.desc&limit=100", &rows)
+		"stock_receipts?select=receipt_id,receipt_no,request_id,batch_no,created_by,supplier_name,received_at,total_amount,status,cancelled_at,items:stock_receipt_items(*)&order=received_at.desc&limit=100", &rows)
 	if err != nil {
 		backendError(w, err)
 		return
@@ -168,36 +172,50 @@ func normalizeReceiptItems(items []receiptItem, receiptID string) []receiptItem 
 	return items
 }
 
-func createReceipt(w http.ResponseWriter, r *http.Request) {
+func createReceipt(w http.ResponseWriter, r *http.Request, user storeUser) {
 	var input receiptRequest
 	if err := decodeJSON(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid receipt JSON"})
 		return
 	}
+	stockRequestID := strings.TrimSpace(input.StockRequestID)
+	if !validUUID(stockRequestID) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "a receipt must fulfill an approved stock request"})
+		return
+	}
+	createReceiptForRequestInput(w, r, stockRequestID, input, user)
+}
+
+func createReceiptForRequest(w http.ResponseWriter, r *http.Request, stockRequestID string, user storeUser) {
+	var input receiptRequest
+	if err := decodeJSON(r, &input); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid receipt JSON"})
+		return
+	}
+	createReceiptForRequestInput(w, r, stockRequestID, input, user)
+}
+
+func createReceiptForRequestInput(w http.ResponseWriter, r *http.Request, stockRequestID string, input receiptRequest, user storeUser) {
 	if len(input.Items) == 0 || len(input.Items) > 50 || len(input.SupplierName) > 120 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "receipt must contain 1–50 items; supplier name is limited to 120 characters"})
 		return
 	}
 	receiptID := strings.TrimSpace(input.RequestID)
-	if receiptID == "" {
-		var err error
-		receiptID, err = newUUID()
-		if err != nil {
-			backendError(w, err)
-			return
-		}
-	}
-	if !validUUID(receiptID) {
+	if receiptID == "" || !validUUID(receiptID) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request_id must be a UUID"})
 		return
 	}
 	var existing []receiptRecord
-	existingPath := "stock_receipts?receipt_id=eq." + url.QueryEscape(receiptID) + "&select=receipt_id,receipt_no,supplier_name,received_at,total_amount,status,cancelled_at,items:stock_receipt_items(*)"
+	existingPath := "stock_receipts?receipt_id=eq." + url.QueryEscape(receiptID) + "&select=receipt_id,receipt_no,request_id,batch_no,created_by,supplier_name,received_at,total_amount,status,cancelled_at,items:stock_receipt_items(*)"
 	if err := fetchSupabaseJSON(r, existingPath, &existing); err != nil {
 		backendError(w, err)
 		return
 	}
 	if len(existing) > 0 {
+		if existing[0].RequestID == nil || *existing[0].RequestID != stockRequestID {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "receipt ID already belongs to another request"})
+			return
+		}
 		existing[0].SyncStatus = "SYNCED"
 		existing[0].Items = normalizeReceiptItems(existing[0].Items, existing[0].ReceiptID)
 		writeJSON(w, http.StatusOK, map[string]any{"message": "Penerimaan ini sudah tersimpan.", "receipt": existing[0]})
@@ -247,24 +265,29 @@ func createReceipt(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	receiptNo := "BRG-" + now.In(time.FixedZone("WIB", 7*60*60)).Format("20060102-150405") + "-" + strings.ToUpper(strings.ReplaceAll(receiptID, "-", "")[:8])
+	batchNo := "BATCH-" + now.In(time.FixedZone("WIB", 7*60*60)).Format("20060102-150405") + "-" + strings.ToUpper(strings.ReplaceAll(receiptID, "-", "")[:8])
 	record := receiptRecord{
 		ReceiptID: receiptID, ReceiptNo: receiptNo, SupplierName: strings.TrimSpace(input.SupplierName),
+		RequestID: &stockRequestID, BatchNo: &batchNo, CreatedBy: &user.ID,
 		ReceivedAt: now.Format(time.RFC3339Nano), TotalAmount: roundTo(total, 2), Status: "POSTED",
 		SyncStatus: "SYNCED", Items: items,
 	}
 	payload := map[string]any{
 		"action": "POST", "receipt_id": receiptID, "receipt_no": receiptNo,
+		"batch_no":      batchNo,
 		"supplier_name": record.SupplierName, "received_at": record.ReceivedAt,
 		"total_amount": record.TotalAmount, "items": items, "product_snapshots": snapshots,
 	}
-	if err := callSupabaseRPC(r, "apply_stock_receipt", payload); err != nil {
+	if err := callSupabaseRPCArgs(r, "receive_stock_request", map[string]any{
+		"p_request_id": stockRequestID, "p_actor_id": user.ID, "p_receipt": payload,
+	}); err != nil {
 		backendError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"message": "Barang masuk disimpan.", "receipt": record})
 }
 
-func cancelReceipt(w http.ResponseWriter, r *http.Request, receiptID string) {
+func cancelReceipt(w http.ResponseWriter, r *http.Request, receiptID string, user storeUser) {
 	receiptID = strings.TrimSpace(receiptID)
 	if !validUUID(receiptID) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "receipt id must be a UUID"})
@@ -319,9 +342,15 @@ func cancelReceipt(w http.ResponseWriter, r *http.Request, receiptID string) {
 		snapshots = append(snapshots, map[string]any{"product_id": p.ProductID, "sku": p.SKU, "stock": stock, "average_cost": averageCost})
 	}
 	now := time.Now().UTC()
-	if err := callSupabaseRPC(r, "apply_stock_receipt", map[string]any{
-		"action": "CANCEL", "receipt_id": receiptID, "cancelled_at": now.Format(time.RFC3339Nano), "product_snapshots": snapshots,
-	}); err != nil {
+	receiptItems := make([]map[string]any, 0, len(receipt.Items))
+	for _, item := range receipt.Items {
+		receiptItems = append(receiptItems, map[string]any{"sku": item.SKU, "quantity": item.Quantity})
+	}
+	payload := map[string]any{
+		"action": "CANCEL", "receipt_id": receiptID, "cancelled_at": now.Format(time.RFC3339Nano),
+		"product_snapshots": snapshots, "receipt_items": receiptItems,
+	}
+	if err := callSupabaseRPCArgs(r, "cancel_stock_receipt_for_user", map[string]any{"p_payload": payload, "p_actor_id": user.ID}); err != nil {
 		backendError(w, err)
 		return
 	}
@@ -349,7 +378,7 @@ func normalizeSaleItems(items []saleItem, saleID string) []saleItem {
 	return items
 }
 
-func createSale(w http.ResponseWriter, r *http.Request) {
+func createSale(w http.ResponseWriter, r *http.Request, user storeUser) {
 	var input saleRequest
 	if err := decodeJSON(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid sale JSON"})
@@ -487,14 +516,16 @@ func createSale(w http.ResponseWriter, r *http.Request) {
 		"tax_rate": taxRate, "tax_amount": tax, "total_amount": total, "payment_method": paymentMethod,
 		"amount_tendered": tendered, "change_amount": change, "gross_profit": record.GrossProfit,
 		"items": items, "product_snapshots": snapshots}
-	if err := callSupabaseRPC(r, "apply_sale_transaction", payload); err != nil {
+	if err := callSupabaseRPCArgs(r, "apply_sale_transaction_for_user", map[string]any{
+		"p_payload": payload, "p_actor_id": user.ID,
+	}); err != nil {
 		backendError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"message": "Penjualan tersimpan.", "sale": record})
 }
 
-func cancelSale(w http.ResponseWriter, r *http.Request, saleID string) {
+func cancelSale(w http.ResponseWriter, r *http.Request, saleID string, user storeUser) {
 	saleID = strings.TrimSpace(saleID)
 	if !validUUID(saleID) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sale id must be a UUID"})
@@ -549,8 +580,9 @@ func cancelSale(w http.ResponseWriter, r *http.Request, saleID string) {
 		snapshots = append(snapshots, map[string]any{"product_id": p.ProductID, "sku": p.SKU, "stock": stock, "average_cost": average})
 	}
 	now := time.Now().UTC()
-	if err := callSupabaseRPC(r, "apply_sale_transaction", map[string]any{"action": "VOID", "sale_id": saleID,
-		"voided_at": now.Format(time.RFC3339Nano), "product_snapshots": snapshots}); err != nil {
+	payload := map[string]any{"action": "VOID", "sale_id": saleID,
+		"voided_at": now.Format(time.RFC3339Nano), "product_snapshots": snapshots}
+	if err := callSupabaseRPCArgs(r, "apply_sale_transaction_for_user", map[string]any{"p_payload": payload, "p_actor_id": user.ID}); err != nil {
 		backendError(w, err)
 		return
 	}
