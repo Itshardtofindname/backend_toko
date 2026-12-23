@@ -1,0 +1,236 @@
+package main
+
+import (
+	"bytes"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+type response struct {
+	Status    string    `json:"status"`
+	Service   string    `json:"service"`
+	Version   string    `json:"version,omitempty"`
+	Timestamp time.Time `json:"timestamp,omitempty"`
+}
+
+type product struct {
+	ID          string  `json:"id,omitempty"`
+	ProductID   string  `json:"product_id,omitempty"`
+	SKU         string  `json:"sku"`
+	Name        string  `json:"name"`
+	CategoryID  int64   `json:"category_id"`
+	Price       float64 `json:"price"`
+	Stock       float64 `json:"stock"`
+	AverageCost float64 `json:"average_cost"`
+}
+
+// Handler is the Vercel Go Function entrypoint for the toko API.
+func Handler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	path := strings.TrimSuffix(r.URL.Path, "/")
+	switch path {
+	case "", "/", "/api", "/api/index":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, "GET, OPTIONS")
+			return
+		}
+		writeJSON(w, http.StatusOK, response{Status: "ok", Service: "backend_toko", Version: "v1"})
+	case "/health", "/api/health", "/api/index/health":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, "GET, OPTIONS")
+			return
+		}
+		writeJSON(w, http.StatusOK, response{Status: "ok", Service: "backend_toko", Timestamp: time.Now().UTC()})
+	case "/api/v1", "/api/index/v1":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, "GET, OPTIONS")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"service": "backend_toko",
+			"version": "v1",
+			"endpoints": map[string]string{
+				"health": "GET /api/v1/health", "products": "GET, POST /api/v1/products; DELETE /api/v1/products?id=... or ?sku=...",
+			},
+		})
+	case "/api/v1/health", "/api/index/v1/health":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, "GET, OPTIONS")
+			return
+		}
+		writeJSON(w, http.StatusOK, response{Status: "ok", Service: "backend_toko", Version: "v1", Timestamp: time.Now().UTC()})
+	case "/api/v1/products", "/api/index/v1/products":
+		if !authorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			listProducts(w, r)
+		case http.MethodPost:
+			saveProduct(w, r)
+		case http.MethodDelete:
+			deleteProduct(w, r)
+		default:
+			methodNotAllowed(w, "GET, POST, DELETE, OPTIONS")
+		}
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "route not found"})
+	}
+}
+
+func authorized(r *http.Request) bool {
+	expected := strings.TrimSpace(os.Getenv("APP_API_TOKEN"))
+	provided := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	return expected != "" && len(expected) == len(provided) && subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
+}
+
+func methodNotAllowed(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+}
+
+func supabaseRequest(r *http.Request, method, path string, payload []byte, prefer string) (*http.Response, error) {
+	baseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("SUPABASE_URL")), "/")
+	key := strings.TrimSpace(os.Getenv("SUPABASE_SECRET_KEY"))
+	if baseURL == "" || key == "" {
+		return nil, errors.New("backend database is not configured")
+	}
+	req, err := http.NewRequestWithContext(r.Context(), method, baseURL+"/rest/v1/"+path, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("apikey", key)
+	if !strings.HasPrefix(key, "sb_secret_") && !strings.HasPrefix(key, "sb_publishable_") {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if prefer != "" {
+		req.Header.Set("Prefer", prefer)
+	}
+	return (&http.Client{Timeout: 15 * time.Second}).Do(req)
+}
+
+func listProducts(w http.ResponseWriter, r *http.Request) {
+	resp, err := supabaseRequest(r, http.MethodGet,
+		"products?select=product_id,sku,name,category_id,price,stock,average_cost&order=product_id.asc", nil, "")
+	if err != nil {
+		backendError(w, err)
+		return
+	}
+	defer resp.Body.Close()
+	copyJSONResponse(w, resp)
+}
+
+func saveProduct(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	var input product
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid product JSON"})
+		return
+	}
+	input.SKU = strings.TrimSpace(input.SKU)
+	input.Name = strings.TrimSpace(input.Name)
+	if input.SKU == "" || input.Name == "" || input.CategoryID < 1 ||
+		!finiteNonnegative(input.Price) || !finiteNonnegative(input.Stock) || !finiteNonnegative(input.AverageCost) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sku, name, positive category_id, and nonnegative numeric price, stock, average_cost are required"})
+		return
+	}
+	if math.Trunc(input.Stock) != input.Stock {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "stock must be a whole number"})
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"sku": input.SKU, "name": input.Name, "category_id": input.CategoryID,
+		"price": input.Price, "stock": input.Stock, "average_cost": input.AverageCost,
+	})
+	path := "products?on_conflict=sku"
+	method := http.MethodPost
+	prefer := "resolution=merge-duplicates,return=representation"
+	if input.ID != "" || input.ProductID != "" {
+		id := input.ProductID
+		if id == "" {
+			id = input.ID
+		}
+		path = "products?product_id=eq." + url.QueryEscape(id)
+		method = http.MethodPatch
+		prefer = "return=representation"
+	}
+	resp, err := supabaseRequest(r, method, path, payload, prefer)
+	if err != nil {
+		backendError(w, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		copyJSONResponse(w, resp)
+		return
+	}
+	var rows []product
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rows); err != nil || len(rows) == 0 {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "database did not return the saved product"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]product{"product": rows[0]})
+}
+
+func deleteProduct(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	sku := strings.TrimSpace(r.URL.Query().Get("sku"))
+	if id == "" && sku == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id or sku is required"})
+		return
+	}
+	filter := "product_id=eq." + url.QueryEscape(id)
+	if id == "" {
+		filter = "sku=eq." + url.QueryEscape(sku)
+	}
+	resp, err := supabaseRequest(r, http.MethodDelete, "products?"+filter, nil, "return=minimal")
+	if err != nil {
+		backendError(w, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		copyJSONResponse(w, resp)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func finiteNonnegative(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0
+}
+
+func backendError(w http.ResponseWriter, err error) {
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+}
+
+func copyJSONResponse(w http.ResponseWriter, resp *http.Response) {
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
