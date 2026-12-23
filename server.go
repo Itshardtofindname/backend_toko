@@ -15,10 +15,10 @@ import (
 )
 
 type response struct {
-	Status    string    `json:"status"`
-	Service   string    `json:"service"`
-	Version   string    `json:"version,omitempty"`
-	Timestamp time.Time `json:"timestamp,omitempty"`
+	Status    string     `json:"status"`
+	Service   string     `json:"service"`
+	Version   string     `json:"version,omitempty"`
+	Timestamp *time.Time `json:"timestamp,omitempty"`
 }
 
 type product struct {
@@ -57,7 +57,8 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 			methodNotAllowed(w, "GET, OPTIONS")
 			return
 		}
-		writeJSON(w, http.StatusOK, response{Status: "ok", Service: "backend_toko", Timestamp: time.Now().UTC()})
+		now := time.Now().UTC()
+		writeJSON(w, http.StatusOK, response{Status: "ok", Service: "backend_toko", Timestamp: &now})
 	case "/api/v1", "/api/index/v1":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, "GET, OPTIONS")
@@ -75,7 +76,8 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 			methodNotAllowed(w, "GET, OPTIONS")
 			return
 		}
-		writeJSON(w, http.StatusOK, response{Status: "ok", Service: "backend_toko", Version: "v1", Timestamp: time.Now().UTC()})
+		now := time.Now().UTC()
+		writeJSON(w, http.StatusOK, response{Status: "ok", Service: "backend_toko", Version: "v1", Timestamp: &now})
 	case "/api/v1/products", "/api/index/v1/products":
 		if !authorized(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
