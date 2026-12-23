@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,13 +24,14 @@ type response struct {
 
 type product struct {
 	ID          string  `json:"id,omitempty"`
-	ProductID   string  `json:"product_id,omitempty"`
+	ProductID   int64   `json:"product_id,omitempty"`
 	SKU         string  `json:"sku"`
 	Name        string  `json:"name"`
 	CategoryID  int64   `json:"category_id"`
 	Price       float64 `json:"price"`
 	Stock       float64 `json:"stock"`
 	AverageCost float64 `json:"average_cost"`
+	Active      bool    `json:"is_active"`
 }
 
 // Handler is the Vercel Go Function entrypoint for the toko API.
@@ -93,7 +95,57 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		default:
 			methodNotAllowed(w, "GET, POST, DELETE, OPTIONS")
 		}
+	case "/api/v1/receipts", "/api/index/v1/receipts":
+		if !authorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			listReceipts(w, r)
+		case http.MethodPost:
+			createReceipt(w, r)
+		default:
+			methodNotAllowed(w, "GET, POST, OPTIONS")
+		}
+	case "/api/v1/sales", "/api/index/v1/sales":
+		if !authorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			listSales(w, r)
+		case http.MethodPost:
+			createSale(w, r)
+		default:
+			methodNotAllowed(w, "GET, POST, OPTIONS")
+		}
 	default:
+		if strings.HasPrefix(path, "/api/v1/receipts/") {
+			if !authorized(r) {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+			if r.Method != http.MethodDelete {
+				methodNotAllowed(w, "DELETE, OPTIONS")
+				return
+			}
+			cancelReceipt(w, r, strings.TrimPrefix(path, "/api/v1/receipts/"))
+			return
+		}
+		if strings.HasPrefix(path, "/api/v1/sales/") {
+			if !authorized(r) {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+			if r.Method != http.MethodDelete {
+				methodNotAllowed(w, "DELETE, OPTIONS")
+				return
+			}
+			cancelSale(w, r, strings.TrimPrefix(path, "/api/v1/sales/"))
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "route not found"})
 	}
 }
@@ -132,7 +184,7 @@ func supabaseRequest(r *http.Request, method, path string, payload []byte, prefe
 
 func listProducts(w http.ResponseWriter, r *http.Request) {
 	resp, err := supabaseRequest(r, http.MethodGet,
-		"products?select=product_id,sku,name,category_id,price,stock,average_cost&order=product_id.asc", nil, "")
+		"products?is_active=eq.true&select=product_id,sku,name,category_id,price,stock,average_cost,is_active&order=product_id.asc", nil, "")
 	if err != nil {
 		backendError(w, err)
 		return
@@ -161,6 +213,22 @@ func saveProduct(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "stock must be a whole number"})
 		return
 	}
+	id := input.ID
+	if id == "" && input.ProductID != 0 {
+		id = strconv.FormatInt(input.ProductID, 10)
+	}
+	// The Apps Script product form does not edit average_cost. Preserve the
+	// current database value when it updates a product without sending an HPP.
+	if id != "" && input.AverageCost == 0 {
+		var current []product
+		if err := fetchSupabaseJSON(r, "products?product_id=eq."+url.QueryEscape(id)+"&select=average_cost", &current); err != nil {
+			backendError(w, err)
+			return
+		}
+		if len(current) > 0 {
+			input.AverageCost = current[0].AverageCost
+		}
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"sku": input.SKU, "name": input.Name, "category_id": input.CategoryID,
 		"price": input.Price, "stock": input.Stock, "average_cost": input.AverageCost,
@@ -168,11 +236,7 @@ func saveProduct(w http.ResponseWriter, r *http.Request) {
 	path := "products?on_conflict=sku"
 	method := http.MethodPost
 	prefer := "resolution=merge-duplicates,return=representation"
-	if input.ID != "" || input.ProductID != "" {
-		id := input.ProductID
-		if id == "" {
-			id = input.ID
-		}
+	if id != "" {
 		path = "products?product_id=eq." + url.QueryEscape(id)
 		method = http.MethodPatch
 		prefer = "return=representation"
@@ -206,7 +270,7 @@ func deleteProduct(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		filter = "sku=eq." + url.QueryEscape(sku)
 	}
-	resp, err := supabaseRequest(r, http.MethodDelete, "products?"+filter, nil, "return=minimal")
+	resp, err := supabaseRequest(r, http.MethodPatch, "products?"+filter, []byte(`{"is_active":false}`), "return=minimal")
 	if err != nil {
 		backendError(w, err)
 		return
